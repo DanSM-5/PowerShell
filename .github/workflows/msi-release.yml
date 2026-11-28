@@ -1,0 +1,215 @@
+name: Publish MSI release
+
+# Upstream PowerShell stopped shipping MSI installers in v7.7.0 (PowerShell/PowerShell#27213).
+# This workflow takes an upstream release tag, downloads the official Microsoft-signed Windows zip
+# packages for that tag, wraps them in MSI installers using the restored WiX sources in tools/msi,
+# and publishes a GitHub release in this repository that contains only the MSI files.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream release tag (e.g. v7.7.0)'
+        required: true
+        type: string
+      architectures:
+        description: 'Comma-separated architectures to build (x64, x86, arm64)'
+        required: true
+        default: 'x64,arm64'
+        type: string
+      make_latest:
+        description: 'Mark the release as "Latest" (ignored for prereleases)'
+        required: true
+        default: true
+        type: boolean
+      overwrite:
+        description: 'If the release already exists, replace its MSI assets'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: msi-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: PowerShell/PowerShell
+  RELEASE_TAG: ${{ inputs.tag }}
+  ARCHITECTURES: ${{ inputs.architectures }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  build-msi:
+    name: Build MSI (${{ inputs.tag }})
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      prerelease: ${{ steps.validate.outputs.prerelease }}
+    steps:
+      - name: Validate inputs
+        id: validate
+        run: |
+          $tag = $env:RELEASE_TAG.Trim()
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?)$') {
+            throw "Tag '$tag' is not a PowerShell release tag like v7.7.0 or v7.7.0-rc.1"
+          }
+          $version = $Matches[1]
+
+          $archs = $env:ARCHITECTURES -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ }
+          $invalid = $archs | Where-Object { $_ -notin 'x64', 'x86', 'arm64' }
+          if (-not $archs -or $invalid) {
+            throw "Invalid architectures '$env:ARCHITECTURES'. Allowed: x64, x86, arm64"
+          }
+
+          gh release view $tag --repo $env:UPSTREAM_REPO --json tagName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Release $tag was not found in $env:UPSTREAM_REPO" }
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$(($version -like '*-*').ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "archs=$($archs -join ',')" >> $env:GITHUB_OUTPUT
+
+      - name: Checkout MSI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            tools/msi
+            assets
+          sparse-checkout-cone-mode: true
+
+      - name: Download and verify official zip packages
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          ARCHS: ${{ steps.validate.outputs.archs }}
+        run: |
+          $downloads = Join-Path $env:RUNNER_TEMP 'downloads'
+          New-Item -ItemType Directory -Path $downloads -Force | Out-Null
+
+          $patterns = @('hashes.sha256') + ($env:ARCHS -split ',' | ForEach-Object { "PowerShell-$env:VERSION-win-$_.zip" })
+          $patternArgs = $patterns | ForEach-Object { '--pattern', $_ }
+          gh release download $env:RELEASE_TAG --repo $env:UPSTREAM_REPO --dir $downloads @patternArgs
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download assets from $env:UPSTREAM_REPO $env:RELEASE_TAG" }
+
+          # hashes.sha256 lines look like: '<sha256> *<file name>'
+          $expected = @{}
+          foreach ($line in Get-Content (Join-Path $downloads 'hashes.sha256')) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') { $expected[$Matches[2].Trim()] = $Matches[1] }
+          }
+
+          foreach ($zip in Get-ChildItem $downloads -Filter *.zip) {
+            if (-not $expected.ContainsKey($zip.Name)) { throw "No published hash for $($zip.Name)" }
+            $actual = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+            if ($actual -ne $expected[$zip.Name]) { throw "Hash mismatch for $($zip.Name): $actual" }
+            Write-Host "Verified $($zip.Name) $actual"
+
+            $arch = [regex]::Match($zip.BaseName, 'win-(\w+)$').Groups[1].Value
+            $dest = Join-Path $env:RUNNER_TEMP "pwsh-$arch"
+            Expand-Archive -Path $zip.FullName -DestinationPath $dest -Force
+
+            $sig = Get-AuthenticodeSignature (Join-Path $dest 'pwsh.exe')
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+              throw "pwsh.exe in $($zip.Name) is not validly signed by Microsoft ($($sig.Status))"
+            }
+            Write-Host "pwsh.exe signature: $($sig.Status) - $($sig.SignerCertificate.Subject)"
+          }
+
+      - name: Build MSI installers
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+          ARCHS: ${{ steps.validate.outputs.archs }}
+        run: |
+          Import-Module ./tools/msi/msi.psm1 -Force
+          $wix = Install-WixToolset
+          $out = Join-Path $env:RUNNER_TEMP 'msi'
+
+          foreach ($arch in $env:ARCHS -split ',') {
+            New-PowerShellMsi -SourcePath (Join-Path $env:RUNNER_TEMP "pwsh-$arch") `
+              -Version $env:VERSION -Architecture $arch -OutputDirectory $out `
+              -IconsPath ./assets -WixBinPath $wix
+          }
+
+          Get-ChildItem $out -Filter *.msi | Format-Table Name, Length
+
+      - name: Upload MSI artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi
+          path: ${{ runner.temp }}/msi/*.msi
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build-msi
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.build-msi.outputs.version }}
+      PRERELEASE: ${{ needs.build-msi.outputs.prerelease }}
+      MAKE_LATEST: ${{ inputs.make_latest }}
+      OVERWRITE: ${{ inputs.overwrite }}
+    steps:
+      - name: Download MSI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: msi
+          path: msi
+
+      - name: Ensure the tag exists in this repository
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --silent 2>/dev/null; then
+            echo "Tag $RELEASE_TAG already exists in $GITHUB_REPOSITORY"
+            exit 0
+          fi
+
+          # Resolve the commit the upstream tag points at (dereferencing annotated tags).
+          sha=$(gh api "repos/$UPSTREAM_REPO/commits/$RELEASE_TAG" --jq .sha)
+          echo "Creating tag $RELEASE_TAG at $sha"
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$sha" --silent; then
+            echo "::error::Could not create tag $RELEASE_TAG in $GITHUB_REPOSITORY. Push it from a local clone first:" \
+              "git fetch upstream tag $RELEASE_TAG && git push origin $RELEASE_TAG"
+            exit 1
+          fi
+
+      - name: Create or update release
+        run: |
+          cd msi
+          {
+            echo "MSI installers for [PowerShell $VERSION](https://github.com/$UPSTREAM_REPO/releases/tag/$RELEASE_TAG)."
+            echo
+            echo "Upstream no longer publishes MSI packages. These installers wrap the official,"
+            echo "Microsoft-signed \`PowerShell-$VERSION-win-<arch>.zip\` packages (hash- and signature-verified)"
+            echo "using the WiX sources upstream removed in PowerShell/PowerShell#27213."
+            echo "The binaries inside are signed by Microsoft; **the .msi files themselves are not signed**."
+            echo
+            echo "| File | SHA256 |"
+            echo "| --- | --- |"
+            for f in *.msi; do
+              echo "| \`$f\` | \`$(sha256sum "$f" | cut -d' ' -f1)\` |"
+            done
+          } > ../notes.md
+          cat ../notes.md
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$OVERWRITE" != "true" ]; then
+              echo "::error::Release $RELEASE_TAG already exists. Re-run with 'overwrite' enabled to replace its assets."
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" ./*.msi --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file ../notes.md
+            exit 0
+          fi
+
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "PowerShell $VERSION (MSI)" --notes-file ../notes.md)
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease --latest=false)
+          elif [ "$MAKE_LATEST" = "true" ]; then
+            args+=(--latest)
+          else
+            args+=(--latest=false)
+          fi
+
+          gh release create "$RELEASE_TAG" ./*.msi "${args[@]}"
